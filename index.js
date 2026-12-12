@@ -11,7 +11,7 @@ const hosts = ["/opt/homebrew/bin/nvim", "/usr/local/bin/nvim", "nvim"]
 const operations = ["diagnostics", "documentSymbol", "hover", "definition", "references", "implementation", "typeDefinition"]
 
 export default {
-  id: "local.mason-lsp",
+  id: "mason-lsp",
   async setup(ctx) {
     await ctx.tool.transform((editor) => editor.add({
       name: "lsp",

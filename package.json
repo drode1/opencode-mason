@@ -1,9 +1,13 @@
 {
-  "name": "opencode-local-mason-lsp",
-  "version": "0.1.1",
+  "name": "opencode-mason",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "exports": {
     ".": "./index.js"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --test --test-skip-pattern='Mason ' test.js && bash .deploy/validate-versions.sh",
+    "test": "node --test test.js"
   }
 }

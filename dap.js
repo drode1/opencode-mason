@@ -99,13 +99,9 @@ export async function registerDap(ctx) {
       const { sessionID, agent, messageID, id, signal } = context
       const { location } = await ctx.session.get({ sessionID })
       const root = await realpath(location.directory)
-      const authorize = (action, resources) => ctx.permission.assert({
-        sessionID, agent, source: { type: "tool", messageID, id },
-        action, resources, save: [resources[0]],
-      })
       let host = sessions.get(sessionID)
       if (host && host.root !== root) { host.close(); host = undefined }
-      let command = { action: input.action, names: input.names }
+      let command
       if (input.action === "launch") {
         if (host) throw new Error("Stop the current debugger first")
         if (!input.path) throw new Error("launch requires path")
@@ -125,6 +121,10 @@ export async function registerDap(ctx) {
           throw new Error("Unsupported metacharacter in Bash arguments")
         }
         const launch = JSON.stringify([adapter, path, ...args])
+        const authorize = (action, resources) => ctx.permission.assert({
+          sessionID, agent, source: { type: "tool", messageID, id },
+          action, resources, save: [resources[0]],
+        })
         await authorize("read", [path, file])
         await authorize("shell", [launch])
         await authorize("dap", [launch])
@@ -132,8 +132,10 @@ export async function registerDap(ctx) {
         command = { action: "launch", adapter, file, args, breakpoints: input.breakpoints ?? [] }
         host = open(root, () => sessions.delete(sessionID))
         sessions.set(sessionID, host)
+      } else {
+        if (!host) return { content: '{"state":"idle"}' }
+        command = { action: input.action, names: input.names }
       }
-      if (!host) return { content: JSON.stringify({ state: "idle" }) }
       const result = await host.request(command, signal)
       return { content: JSON.stringify(result) }
     },

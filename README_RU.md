@@ -43,5 +43,7 @@ MIT, см. [LICENSE](LICENSE).
 
 ## Скриншоты
 
-![basedpyright сообщает об ошибке reportAssignmentType в строке 0, позиция 13](docs/screenshots/lsp-diagnostics.png)
-![Отладчик показывает значение answer до и после выполнения answer += 1](docs/screenshots/dap-breakpoint.png)
+OpenCode Desktop с демонстрационными файлами и демо-моделью со сценарием. Вызовы инструментов настоящие; ответ под ними повторяет выбранные значения из их результатов.
+
+![Вызов lsp diagnostics для diagnostics.py: basedpyright сообщает об ошибке reportAssignmentType в строке 0, позиция 13](docs/screenshots/lsp-diagnostics.png)
+![Пять вызовов dap для debug.py: answer равен 41 на строке 2 и 42 на строке 3 после next](docs/screenshots/dap-breakpoint.png)

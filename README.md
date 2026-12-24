@@ -43,5 +43,7 @@ MIT, see [LICENSE](LICENSE).
 
 ## Screenshots
 
-![basedpyright reports reportAssignmentType at line 0, character 13](docs/screenshots/lsp-diagnostics.png)
-![Debugger showing answer before and after answer += 1](docs/screenshots/dap-breakpoint.png)
+OpenCode Desktop with demo files and a scripted demo model. The tool calls are real; the reply under them repeats selected values from their results.
+
+![lsp diagnostics on diagnostics.py: basedpyright reports reportAssignmentType at line 0, character 13](docs/screenshots/lsp-diagnostics.png)
+![Five dap calls on debug.py: answer is 41 at line 2 and 42 at line 3 after next](docs/screenshots/dap-breakpoint.png)

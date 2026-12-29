@@ -7,7 +7,7 @@
 
 > **Disclaimer.** This is an independent plugin. It is not affiliated with, endorsed by or maintained by the OpenCode project or Anomaly.
 
-One server plugin for OpenCode V2 and Rune with two tools: `lsp` and `dap`. It uses the tools you already installed with Mason.
+One server plugin for OpenCode V2 and OpenCode with two tools: `lsp` and `dap`. It uses the tools you already installed with Mason.
 
 ## Install
 

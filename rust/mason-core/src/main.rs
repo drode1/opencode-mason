@@ -253,7 +253,7 @@ impl DebugHost {
                 "NONE",
                 "-n",
                 "-c",
-                "lua dofile(vim.env.MASON_DAP_BRIDGE)",
+                "lua local ok, err = pcall(dofile, vim.env.MASON_DAP_BRIDGE); if not ok then io.stderr:write(tostring(err) .. '\\n'); os.exit(1) end",
             ])
             .current_dir(root)
             .env("HOME", home_directory())

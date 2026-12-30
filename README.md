@@ -13,11 +13,23 @@ The OpenCode adapter is intentionally thin. A packaged `opencode-mason-sidecar` 
 
 ## Install
 
+Install a versioned release over SSH:
+
 ```sh
-opencode plugin add 'git+https://github.com/drode1/opencode-mason.git#vX.Y.Z'
+opencode plugin add 'git+ssh://git@github.com/drode1/opencode-mason.git#vX.Y.Z'
 ```
 
 If you move from the separate plugins, remove `mason-lsp` and `mason-dap` from the config.
+
+## Rollback
+
+To return to an earlier release, install its versioned tag with the same command:
+
+```sh
+opencode plugin add 'git+ssh://git@github.com/drode1/opencode-mason.git#vX.Y.Z'
+```
+
+Replace `vX.Y.Z` with the tag to restore, for example `v1.0.1`. Keep the ref pinned to a release tag or commit instead of a moving branch. Install and roll back with `opencode plugin add` only, without manual cloning or deleting the plugin directory.
 
 ## LSP
 

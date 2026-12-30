@@ -13,11 +13,23 @@
 
 ## Установка
 
+Установите версионированный выпуск по SSH:
+
 ```sh
-opencode plugin add 'git+https://github.com/drode1/opencode-mason.git#vX.Y.Z'
+opencode plugin add 'git+ssh://git@github.com/drode1/opencode-mason.git#vX.Y.Z'
 ```
 
 При переходе с отдельных плагинов уберите из конфигурации `mason-lsp` и `mason-dap`.
+
+## Откат
+
+Чтобы вернуться к предыдущему выпуску, установите его тег той же командой:
+
+```sh
+opencode plugin add 'git+ssh://git@github.com/drode1/opencode-mason.git#vX.Y.Z'
+```
+
+Замените `vX.Y.Z` на восстанавливаемый тег, например `v1.0.1`. Фиксируйте тег выпуска или коммит, а не изменяющуюся ветку. Устанавливайте и откатывайте плагин только через `opencode plugin add`, без ручного клонирования и удаления каталога плагина.
 
 ## LSP
 

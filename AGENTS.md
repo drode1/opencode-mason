@@ -27,3 +27,7 @@ A push to `main` on Forgejo releases automatically unless the head commit messag
 - For MINOR or MAJOR, bump the version yourself and include it in the same push as the change. Otherwise the change is released as PATCH.
 - For docs-only and test-only changes, put `[skip ci]` in the head commit message and run `npm run check` locally, because `[skip ci]` also skips validation.
 - The workflow writes a generic release body, and the GitHub mirror generates its notes. Add the bump and the reason to both after publication.
+
+## Sidecars in the release tag
+
+OpenCode installs a Git plugin without building it, so the tagged commit must hold `dist/sidecar/darwin-arm64` and `dist/sidecar/linux-x64`. After any change in `rust/`, run `node .deploy/tag-sidecars.mjs build` on a Mac and commit the staged files. The release stops at `node .deploy/tag-sidecars.mjs check` when a sidecar is missing or older than the Rust sources.

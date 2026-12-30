@@ -5,8 +5,11 @@ import { fileURLToPath } from "node:url"
 import { createInterface } from "node:readline"
 
 const PROTOCOL = "v1"
+// Longer than every limit inside the sidecar and its Neovim scripts, so only a stuck one reaches it.
+const REQUEST_LIMIT_MS = 45_000
 let selectedSidecar
 let client
+let scripts
 
 function executableName() {
   return process.platform === "win32" ? "opencode-mason-sidecar.exe" : "opencode-mason-sidecar"
@@ -62,6 +65,8 @@ class SidecarClient {
     this.child = spawn(executable, [], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      // Its own process group, so stopping a stuck sidecar also stops its Neovim processes.
+      detached: process.platform !== "win32",
     })
     this.lines = createInterface({ input: this.child.stdout })
     this.pending = undefined
@@ -72,7 +77,13 @@ class SidecarClient {
     this.child.stderr.setEncoding("utf8").on("data", text => {
       this.errorText = (this.errorText + text).slice(-2048)
     })
-    this.child.on("error", error => this.fail(error))
+    this.child.stdin.on("error", () => {
+      // The exit handler reports why the sidecar stopped reading.
+    })
+    this.child.on("error", error => {
+      this.dead = true
+      this.fail(error)
+    })
     this.child.on("exit", (code, signal) => {
       this.dead = true
       this.fail(new Error(this.errorText || `Mason sidecar exited (${code ?? signal ?? "unknown"})`))
@@ -83,7 +94,7 @@ class SidecarClient {
     const pending = this.pending
     if (!pending) return
     this.pending = undefined
-    if (pending.abort) pending.signal?.removeEventListener("abort", pending.abort)
+    pending.release()
     try {
       const parts = line.split("\t")
       if (parts[0] !== PROTOCOL) throw new Error("OpenCode Mason Rust sidecar returned an unsupported protocol")
@@ -106,16 +117,23 @@ class SidecarClient {
     const pending = this.pending
     this.pending = undefined
     if (pending) {
-      if (pending.abort) pending.signal?.removeEventListener("abort", pending.abort)
+      pending.release()
       pending.reject(error)
     }
   }
 
   call(command, fields, signal) {
-    const run = () => this.perform(command, fields, signal)
-    const result = this.queue.then(run, run)
-    this.queue = result.catch(() => {})
-    return result
+    const answer = this.queue.then(() => this.perform(command, fields, signal))
+    this.queue = answer.catch(() => {})
+    if (!signal) return answer
+    // A cancel frees only its caller. The sidecar finishes the step and drops the answer: killing it
+    // would end the debuggers of every other session.
+    return new Promise((resolve, reject) => {
+      const interrupted = () => reject(new Error("Mason sidecar request interrupted"))
+      if (signal.aborted) interrupted()
+      signal.addEventListener("abort", interrupted, { once: true })
+      answer.then(resolve, reject).finally(() => signal.removeEventListener("abort", interrupted))
+    })
   }
 
   perform(command, fields, signal) {
@@ -123,52 +141,54 @@ class SidecarClient {
     if (signal?.aborted) throw new Error("Mason sidecar request interrupted")
     const request = [PROTOCOL, command, ...fields].join("\t") + "\n"
     return new Promise((resolve, reject) => {
-      const abort = () => {
-        this.close()
-        reject(new Error("Mason sidecar request interrupted"))
-      }
-      this.pending = { command, resolve, reject, signal, abort }
-      signal?.addEventListener("abort", abort, { once: true })
-      try {
-        this.child.stdin.write(request)
-      } catch (error) {
-        this.pending = undefined
-        signal?.removeEventListener("abort", abort)
-        reject(error)
-      }
+      const timer = setTimeout(() => this.close(new Error(`Mason sidecar did not answer ${command} in time`)), REQUEST_LIMIT_MS)
+      this.pending = { command, resolve, reject, release: () => clearTimeout(timer) }
+      this.child.stdin.write(request)
     })
   }
 
-  close() {
+  close(reason = new Error("OpenCode Mason Rust sidecar closed")) {
     if (this.dead) return
     this.dead = true
-    this.fail(new Error("OpenCode Mason Rust sidecar closed"))
+    this.fail(reason)
     this.lines.close()
-    this.child.kill()
+    try {
+      if (process.platform !== "win32" && this.child.pid) process.kill(-this.child.pid, "SIGTERM")
+      else this.child.kill()
+    } catch {
+      // The process group is already gone.
+    }
+  }
+}
+
+async function start() {
+  const next = new SidecarClient(resolveMasonSidecarPath())
+  client = next
+  try {
+    await next.call("init", [encode(scripts.requestLua), encode(scripts.debugLua)])
+  } catch (error) {
+    next.close()
+    if (client === next) client = undefined
+    throw error
   }
 }
 
 async function call(command, fields, signal) {
-  if (!client) throw new Error("OpenCode Mason Rust sidecar is not initialized")
+  if (!scripts) throw new Error("OpenCode Mason Rust sidecar is not initialized")
+  // A sidecar that stopped is started again, so one failure does not disable Mason until a reload.
+  if (!client || client.dead) await start()
   return client.call(command, fields, signal)
 }
 
 export async function ensureMasonSidecar({ requestLua, debugLua }) {
-  if (client) return
-  const next = new SidecarClient(resolveMasonSidecarPath())
-  client = next
-  try {
-    await next.call("init", [encode(requestLua), encode(debugLua)])
-  } catch (error) {
-    next.close()
-    client = undefined
-    throw error
-  }
+  scripts = { requestLua, debugLua }
+  if (!client || client.dead) await start()
 }
 
 export async function shutdownMasonSidecar() {
   const current = client
   client = undefined
+  scripts = undefined
   if (!current) return
   try {
     if (!current.dead) await current.call("shutdown", [])

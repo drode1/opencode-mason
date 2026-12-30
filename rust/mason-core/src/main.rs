@@ -6,7 +6,7 @@ use mason_core::{
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
@@ -505,14 +505,16 @@ fn run_capture(mut command: Command, timeout: Duration, max_output: usize) -> Re
     let mut child = command
         .spawn()
         .map_err(|error| format!("Cannot start Neovim LSP client: {error}"))?;
+    // Read while the client runs: a long answer fills the pipe and would stop it from exiting.
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
     let started = Instant::now();
-    loop {
-        if child
+    let status = loop {
+        if let Some(status) = child
             .try_wait()
             .map_err(|error| format!("Cannot inspect Neovim LSP client: {error}"))?
-            .is_some()
         {
-            break;
+            break status;
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
@@ -520,23 +522,31 @@ fn run_capture(mut command: Command, timeout: Duration, max_output: usize) -> Re
             return Err("Neovim LSP client timed out".to_string());
         }
         thread::sleep(Duration::from_millis(10));
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("Cannot collect Neovim LSP response: {error}"))?;
-    if output.stdout.len() > max_output {
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    if stdout.len() > max_output {
         return Err("Neovim LSP response is too large".to_string());
     }
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = stderr.join().unwrap_or_default();
+        let error = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if error.is_empty() {
             "Neovim LSP client exited with an error".to_string()
         } else {
             error
         });
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| "Neovim LSP client returned non-UTF-8 output".to_string())
+    String::from_utf8(stdout).map_err(|_| "Neovim LSP client returned non-UTF-8 output".to_string())
+}
+
+fn read_in_background(source: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut source) = source {
+            let _ = source.read_to_end(&mut bytes);
+        }
+        bytes
+    })
 }
 
 fn launch_descriptor(launch: &LaunchInput) -> String {

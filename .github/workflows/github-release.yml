@@ -78,6 +78,8 @@ jobs:
         if: github.event.repository.name == 'opencode-fleet'
         with:
           bun-version: '1.4.5'
+      - name: Install Neovim for DAP tests
+        run: sudo apt-get update && sudo apt-get install -y neovim
       - name: Install shfmt for Guards
         if: github.event.repository.name == 'opencode-guards'
         run: sudo apt-get update && sudo apt-get install -y shfmt

@@ -1,13 +1,7 @@
-import { execFile } from "node:child_process"
 import { realpath, stat } from "node:fs/promises"
-import { homedir } from "node:os"
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { fileURLToPath } from "node:url"
-import { promisify } from "node:util"
+import { masonLsp } from "./src/sidecar.mjs"
 
-const exec = promisify(execFile)
-const script = fileURLToPath(new URL("./request.lua", import.meta.url))
-const hosts = ["/opt/homebrew/bin/nvim", "/usr/local/bin/nvim", "nvim"]
 const operations = ["diagnostics", "documentSymbol", "hover", "definition", "references", "implementation", "typeDefinition"]
 
 export async function registerLsp(ctx) {
@@ -42,23 +36,10 @@ export async function registerLsp(ctx) {
         resources: [rel, file],
         save: [rel],
       })
-      const mason = resolve(process.env.XDG_DATA_HOME || resolve(homedir(), ".local/share"), "nvim/mason/bin")
-      const pathEnv = [mason, "/opt/homebrew/bin", "/usr/local/bin", process.env.PATH].filter(Boolean).join(":")
-      for (const host of hosts) {
-        try {
-          const { stdout } = await exec(host, ["--headless", "-u", "NONE", "-i", "NONE", "-n", "-l", script,
-            file, root, operation, String(line ?? ""), String(column ?? "")], {
-            cwd: root, signal: context.signal, timeout: 15_000, maxBuffer: 128 * 1024,
-            env: { ...process.env, PATH: pathEnv },
-          })
-          const result = JSON.parse(stdout)
-          if (result.error) throw new Error(result.error)
-          return { content: JSON.stringify(result) }
-        } catch (error) {
-          if (error.code !== "ENOENT") throw error
-        }
-      }
-      throw new Error("Neovim is required as the headless LSP client.")
+      const [result] = await masonLsp({ root, file, operation, line, column }, context.signal)
+      const response = JSON.parse(result)
+      if (response.error) throw new Error(response.error)
+      return { content: JSON.stringify(response) }
     },
   }))
 }

@@ -9,6 +9,8 @@
 
 One server plugin for OpenCode V2 and OpenCode with two tools: `lsp` and `dap`. It uses the tools you already installed with Mason.
 
+The OpenCode adapter is intentionally thin. A packaged `opencode-mason-sidecar` Rust executable owns request validation, Neovim process management, LSP calls and DAP session state over a line-oriented `v1` stdio protocol. The Lua files remain the Neovim API bridge. The supported package runtime looks for the platform binary in `dist/sidecar/<platform>-<arch>`; a source checkout may use the local Cargo debug or release binary. Build it with `npm run bundle`.
+
 ## Install
 
 ```sh
@@ -35,8 +37,7 @@ Each chat gets its own headless Neovim; state persists between calls. After 10 i
 
 ## Checks
 
-`npm run check` checks registration, unloading, permissions and the version without Neovim. `npm test` also runs real programs and checks go-to-definition through basedpyright while stopped in the debugger, the stack, stepping and chat isolation. The full test needs the adapters above, Python 3, Go and Bash 5.
-
+`npm run check` builds the Rust sidecar, checks the JavaScript adapter, Rust tests, formatting, Clippy and package metadata. `npm test` also runs real programs and checks go-to-definition through basedpyright while stopped in the debugger, the stack, stepping and chat isolation. The full test needs the adapters above, Python 3, Go and Bash 5.
 ## License
 
 MIT, see [LICENSE](LICENSE).

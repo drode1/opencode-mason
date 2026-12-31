@@ -1,10 +1,41 @@
-import { realpath, stat } from "node:fs/promises"
-import { isAbsolute, relative, resolve } from "node:path"
-import { masonDapAction, masonDapClose, masonDapLaunch, masonPrepareLaunch } from "./src/sidecar.mjs"
+import { realpath } from "node:fs/promises"
+import { resolve } from "node:path"
+import { MasonSidecar } from "./src/sidecar.mjs"
 
 const actions = ["launch", "status", "stack", "variables", "next", "stepIn", "stepOut", "continue", "stop"]
+const idleMs = 10 * 60_000
+
+/** The debugger of one chat. It closes itself after an error, at the end of the program and when idle. */
+class Debugger {
+  constructor(root, sidecar, forget) {
+    Object.assign(this, { root, sidecar, forget })
+  }
+
+  close() {
+    clearTimeout(this.idle)
+    this.forget()
+    this.sidecar.close()
+  }
+
+  async run(request) {
+    clearTimeout(this.idle)
+    try {
+      const [content] = await request(this.sidecar)
+      const { error, state } = JSON.parse(content)
+      if (error) throw new Error(error)
+      clearTimeout(this.idle)
+      if (state === "ended") this.close()
+      else this.idle = setTimeout(() => this.close(), idleMs).unref()
+      return { content }
+    } catch (error) {
+      this.close()
+      throw error
+    }
+  }
+}
 
 export async function registerDap(ctx) {
+  const debuggers = new Map()
   const controller = new AbortController()
   const registration = await ctx.tool.transform(editor => editor.add({
     name: "dap",
@@ -24,46 +55,50 @@ export async function registerDap(ctx) {
       const { sessionID, agent, messageID, id, signal } = context
       const { location } = await ctx.session.get({ sessionID })
       const root = await realpath(location.directory)
+      let current = debuggers.get(sessionID)
+      if (current && current.root !== root) {
+        current.close()
+        current = undefined
+      }
       if (input.action !== "launch") {
-        const fields = await masonDapAction(sessionID, root, input.action, input.names ?? [], signal)
-        const response = JSON.parse(fields[0])
-        if (response.error) throw new Error(response.error)
-        return { content: JSON.stringify(response) }
+        if (!current) return { content: '{"state":"idle"}' }
+        return current.run((sidecar) => sidecar.action(input.action, input.names ?? [], signal))
       }
+      if (current) throw new Error("Stop the current debugger first")
       if (!input.path) throw new Error("launch requires path")
-      const file = await realpath(resolve(root, input.path))
-      const path = relative(root, file)
-      if (isAbsolute(path) || path.startsWith("../") || !(await stat(file)).isFile()) {
-        throw new Error("Expected a regular file inside the session directory")
+      const file = resolve(root, input.path)
+      const sidecar = new MasonSidecar()
+      try {
+        const [path, descriptor] = await sidecar.prepareLaunch({
+          root, file, args: input.args ?? [], breakpoints: input.breakpoints ?? [],
+        }, signal)
+        const authorize = (action, resources) => ctx.permission.assert({
+          sessionID, agent, source: { type: "tool", messageID, id },
+          action, resources, save: [resources[0]],
+        })
+        await authorize("read", [path, resolve(root, path)])
+        await authorize("shell", [descriptor])
+        await authorize("dap", [descriptor])
+        if (debuggers.has(sessionID) || signal.aborted || controller.signal.aborted) throw new Error("Launch superseded")
+      } catch (error) {
+        sidecar.close()
+        throw error
       }
-      const launch = {
-        root,
-        file,
-        args: input.args ?? [],
-        breakpoints: input.breakpoints ?? [],
-      }
-      const [, relativePath, descriptor] = await masonPrepareLaunch(sessionID, launch, signal)
-      const authorize = (action, resources) => ctx.permission.assert({
-        sessionID, agent, source: { type: "tool", messageID, id },
-        action, resources, save: [resources[0]],
+      const started = new Debugger(root, sidecar, () => {
+        if (debuggers.get(sessionID) === started) debuggers.delete(sessionID)
       })
-      await authorize("read", [relativePath, file])
-      await authorize("shell", [descriptor])
-      await authorize("dap", [descriptor])
-      if (signal.aborted || controller.signal.aborted) throw new Error("Launch superseded")
-      const fields = await masonDapLaunch(sessionID, launch, signal)
-      const response = JSON.parse(fields[0])
-      if (response.error) throw new Error(response.error)
-      return { content: JSON.stringify(response) }
+      debuggers.set(sessionID, started)
+      return started.run((sidecar) => sidecar.launch(signal))
     },
   }))
   void (async () => {
     for await (const event of ctx.event.subscribe({ types: ["session.deleted", "session.moved"], signal: controller.signal })) {
-      void masonDapClose(event.data.sessionID, controller.signal).catch(() => {})
+      debuggers.get(event.data.sessionID)?.close()
     }
   })().catch(() => {})
   return async () => {
     controller.abort()
+    for (const current of debuggers.values()) current.close()
     await registration.dispose()
   }
 }

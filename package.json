@@ -21,11 +21,11 @@
   "scripts": {
     "bundle": "npm run build:sidecar",
     "build:sidecar": "node .deploy/build-sidecar.mjs --release",
-    "test": "npm run build:sidecar && node --test test.js test/sidecar.test.mjs test/recovery.test.mjs",
+    "test": "npm run build:sidecar && node --test test.js test/mason.test.mjs",
     "test:rust": "cargo test --locked --manifest-path rust/mason-core/Cargo.toml",
     "test:rust:fmt": "cargo fmt --all --manifest-path rust/mason-core/Cargo.toml -- --check",
     "test:rust:clippy": "cargo clippy --locked --manifest-path rust/mason-core/Cargo.toml --all-targets -- -D warnings",
     "check:rust": "npm run test:rust && npm run test:rust:fmt && npm run test:rust:clippy",
-    "check": "node --check index.js && node --check lsp.js && node --check dap.js && node --check src/sidecar.mjs && npm run build:sidecar && node --test --test-skip-pattern='Mason ' test.js test/sidecar.test.mjs test/recovery.test.mjs && bash .deploy/validate-versions.sh && npm run check:rust && git diff --check"
+    "check": "node --check index.js && node --check lsp.js && node --check dap.js && node --check src/sidecar.mjs && npm run build:sidecar && node --test --test-skip-pattern='Mason ' test.js test/mason.test.mjs && bash .deploy/validate-versions.sh && npm run check:rust && git diff --check"
   }
 }

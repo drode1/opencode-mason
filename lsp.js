@@ -1,6 +1,6 @@
 import { realpath, stat } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { masonLsp } from "./src/sidecar.mjs"
+import { MasonSidecar } from "./src/sidecar.mjs"
 
 const operations = ["diagnostics", "documentSymbol", "hover", "definition", "references", "implementation", "typeDefinition"]
 
@@ -36,10 +36,15 @@ export async function registerLsp(ctx) {
         resources: [rel, file],
         save: [rel],
       })
-      const [result] = await masonLsp({ root, file, operation, line, column }, context.signal)
-      const response = JSON.parse(result)
-      if (response.error) throw new Error(response.error)
-      return { content: JSON.stringify(response) }
+      const sidecar = new MasonSidecar()
+      try {
+        const [content] = await sidecar.lsp({ root, file, operation, line, column }, context.signal)
+        const { error } = JSON.parse(content)
+        if (error) throw new Error(error)
+        return { content }
+      } finally {
+        sidecar.close()
+      }
     },
   }))
 }

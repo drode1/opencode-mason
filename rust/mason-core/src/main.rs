@@ -1,219 +1,128 @@
 #![forbid(unsafe_code)]
 
-use mason_core::{
-    DebugAction, DebugAdapter, LspOperation, lsp_position, project_file_allowed, validate_launch,
-};
-use std::collections::HashMap;
+//! Runs headless Neovim for the plugin: one LSP request, or the debugger of one chat.
+//!
+//! The plugin starts one process for each of them, so a slow or stuck one holds up no other.
+//! Requests and answers are lines of tab-separated fields; text fields are base64.
+
+use mason_core::{DebugAdapter, validate_launch};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const PROTOCOL: &str = "v1";
-const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const PROTOCOL: &str = "v2";
 const MAX_LSP_OUTPUT_BYTES: usize = 128 * 1024;
 const LSP_TIMEOUT: Duration = Duration::from_secs(15);
-const DAP_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The bridge ends the debugged program in at most 3.2 seconds.
+const DAP_CLOSE_TIMEOUT: Duration = Duration::from_millis(4_500);
 
 type Result<T> = std::result::Result<T, String>;
+/// Shared with the thread that reads requests: closing it asks Neovim to end the program.
+type HostInput = Arc<Mutex<Option<ChildStdin>>>;
 
+#[derive(Default)]
 struct Service {
-    request_lua: Option<PathBuf>,
-    debug_lua: Option<PathBuf>,
-    hosts: HashMap<String, DebugHost>,
+    launch: Option<LaunchInput>,
+    host: Option<DebugHost>,
+    input: HostInput,
 }
 
 impl Service {
-    fn new() -> Self {
-        Self {
-            request_lua: None,
-            debug_lua: None,
-            hosts: HashMap::new(),
-        }
+    fn handle(&mut self, line: &str) -> String {
+        self.dispatch(line).map_or_else(
+            |error| response("error", &[error]),
+            |fields| response("ok", &fields),
+        )
     }
 
-    fn handle(&mut self, line: &str) -> (String, bool) {
-        let parts: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
-        let command = parts.get(1).copied().unwrap_or("");
-        let stop = command == "shutdown";
-        let response = match self.dispatch(&parts) {
-            Ok(response) => response,
-            Err(error) => response_error(&error),
-        };
-        (response, stop)
-    }
-
-    fn dispatch(&mut self, parts: &[&str]) -> Result<String> {
-        if parts.first().copied() != Some(PROTOCOL) {
-            return Err("Unsupported Mason sidecar protocol".to_string());
-        }
-        let command = parts
-            .get(1)
-            .copied()
-            .ok_or_else(|| "Missing Mason sidecar command".to_string())?;
-        match command {
-            "init" => self.init(parts),
-            "ping" => {
-                expect_len(parts, 2)?;
-                Ok(response_ok(command, &[]))
+    fn dispatch(&mut self, line: &str) -> Result<Vec<String>> {
+        let mut fields = Fields::new(line)?;
+        match fields.raw()? {
+            "lsp" => {
+                let script = fields.path()?;
+                let project = ProjectFile::resolve(&fields.path()?, &fields.path()?)?;
+                let position = [fields.raw()?, fields.raw()?, fields.raw()?];
+                fields.end()?;
+                Ok(vec![run_lsp(&script, &project, position)?])
             }
-            "lsp" => self.lsp(parts),
-            "prepare_launch" => self.prepare_launch(parts),
-            "dap_launch" => self.dap_launch(parts),
-            "dap_action" => self.dap_action(parts),
-            "dap_close" => self.dap_close(parts),
-            "shutdown" => {
-                expect_len(parts, 2)?;
-                self.close_all();
-                Ok(response_ok(command, &[]))
+            "prepare_launch" => {
+                let project = ProjectFile::resolve(&fields.path()?, &fields.path()?)?;
+                let breakpoints = fields.raw()?.to_string();
+                let args = fields.texts()?;
+                let adapter = validate_launch(&project.file, &args)?;
+                let launch = LaunchInput {
+                    project,
+                    adapter,
+                    args,
+                    breakpoints,
+                };
+                let answer = vec![launch.project.relative.clone(), launch.descriptor()];
+                self.launch = Some(launch);
+                Ok(answer)
             }
-            _ => Err(format!("Unknown Mason sidecar command: {command}")),
-        }
-    }
-
-    fn init(&mut self, parts: &[&str]) -> Result<String> {
-        expect_len(parts, 4)?;
-        let request_lua = decode_path(parts[2], "request.lua")?;
-        let debug_lua = decode_path(parts[3], "debug.lua")?;
-        ensure_regular_file(&request_lua, "request.lua")?;
-        ensure_regular_file(&debug_lua, "debug.lua")?;
-        self.request_lua = Some(request_lua);
-        self.debug_lua = Some(debug_lua);
-        Ok(response_ok("init", &[]))
-    }
-
-    fn lsp(&self, parts: &[&str]) -> Result<String> {
-        expect_len(parts, 7)?;
-        let root = decode_path(parts[2], "session directory")?;
-        let file = decode_path(parts[3], "project file")?;
-        let operation =
-            LspOperation::from_name(parts[4]).ok_or_else(|| "Unknown LSP operation".to_string())?;
-        let line = parse_optional_usize(parts[5], "line")?;
-        let column = parse_optional_usize(parts[6], "column")?;
-        let project = canonical_project_file(&root, &file)?;
-        if operation.requires_position() {
-            let line_number = line.ok_or_else(|| {
-                "Specify a valid one-based line and character column.".to_string()
-            })?;
-            let source_line = read_source_line(&project.file, line_number)?;
-            if lsp_position(line, column, Some(&source_line)).is_none() {
-                return Err("Specify a valid one-based line and character column.".to_string());
+            // Starts what `prepare_launch` checked and the user approved.
+            "launch" => {
+                let script = fields.path()?;
+                fields.end()?;
+                let launch = self.launch.take().ok_or("No launch is prepared")?;
+                let host = DebugHost::spawn(&launch.project.root, &script, &self.input)?;
+                self.host
+                    .insert(host)
+                    .request(&launch.command())
+                    .map(|answer| vec![answer])
             }
+            "action" => {
+                let action = fields.raw()?;
+                let names = fields.texts()?;
+                let host = self.host.as_mut().ok_or("No debugger is running")?;
+                host.request(&action_command(action, &names))
+                    .map(|answer| vec![answer])
+            }
+            command => Err(format!("Unknown Mason sidecar command: {command}")),
         }
-        let request_lua = self
-            .request_lua
-            .as_deref()
-            .ok_or_else(|| "Mason sidecar is not initialized".to_string())?;
-        let output = run_lsp(
-            request_lua,
-            &project.root,
-            &project.file,
-            parts[4],
-            line,
-            column,
-        )?;
-        Ok(response_ok("lsp", &[output]))
     }
+}
 
-    fn prepare_launch(&mut self, parts: &[&str]) -> Result<String> {
-        expect_min_len(parts, 6)?;
-        let session_id = decode_text(parts[2], "session id")?;
-        let launch = parse_launch(parts, 3)?;
-        self.expire_idle(&session_id);
-        if let Some(host) = self.hosts.get(&session_id)
-            && host.root == launch.root
-        {
-            return Err("Stop the current debugger first".to_string());
-        }
-        if let Some(mut host) = self.hosts.remove(&session_id) {
-            host.close();
-        }
-        let descriptor = launch_descriptor(&launch);
-        Ok(response_ok(
-            "prepare_launch",
-            &[
-                launch.adapter.name().to_string(),
-                launch.relative,
-                descriptor,
-            ],
-        ))
-    }
+/// The fields of one request, taken in their order.
+struct Fields<'a>(std::str::Split<'a, char>);
 
-    fn dap_launch(&mut self, parts: &[&str]) -> Result<String> {
-        expect_min_len(parts, 6)?;
-        let session_id = decode_text(parts[2], "session id")?;
-        self.expire_idle(&session_id);
-        if self.hosts.contains_key(&session_id) {
-            return Err("Stop the current debugger first".to_string());
-        }
-        let launch = parse_launch(parts, 3)?;
-        let command = dap_launch_command(&launch);
-        let debug_lua = self
-            .debug_lua
-            .as_deref()
-            .ok_or_else(|| "Mason sidecar is not initialized".to_string())?;
-        let mut host = DebugHost::spawn(&launch.root, debug_lua)?;
-        let response = host.request(&command)?;
-        if response_is_error(&response) || response_is_ended(&response) {
-            host.close();
-        } else {
-            self.hosts.insert(session_id, host);
-        }
-        Ok(response_ok("dap_launch", &[response]))
-    }
-
-    fn dap_action(&mut self, parts: &[&str]) -> Result<String> {
-        expect_min_len(parts, 6)?;
-        let session_id = decode_text(parts[2], "session id")?;
-        let root = decode_path(parts[3], "session directory")?;
-        let action =
-            DebugAction::from_name(parts[4]).ok_or_else(|| "Unknown DAP action".to_string())?;
-        let names = parse_names(parts, 5)?;
-        self.expire_idle(&session_id);
-        let Some(mut host) = self.hosts.remove(&session_id) else {
-            return Ok(response_ok("dap_action", &[idle_result()]));
-        };
-        let canonical_root = fs::canonicalize(&root)
-            .map_err(|error| format!("Cannot resolve session directory: {error}"))?;
-        if canonical_root != host.root {
-            host.close();
-            return Ok(response_ok("dap_action", &[idle_result()]));
-        }
-        let command = dap_action_command(action, &names);
-        let response = host.request(&command)?;
-        if response_is_error(&response) || response_is_ended(&response) {
-            host.close();
-        } else {
-            self.hosts.insert(session_id, host);
-        }
-        Ok(response_ok("dap_action", &[response]))
-    }
-
-    fn dap_close(&mut self, parts: &[&str]) -> Result<String> {
-        expect_len(parts, 3)?;
-        let session_id = decode_text(parts[2], "session id")?;
-        if let Some(mut host) = self.hosts.remove(&session_id) {
-            host.close();
-        }
-        Ok(response_ok("dap_close", &[]))
-    }
-
-    fn expire_idle(&mut self, session_id: &str) {
-        let expired = self
-            .hosts
-            .get(session_id)
-            .is_some_and(|host| host.last_activity.elapsed() >= DAP_IDLE_TIMEOUT);
-        if expired && let Some(mut host) = self.hosts.remove(session_id) {
-            host.close();
+impl<'a> Fields<'a> {
+    fn new(line: &'a str) -> Result<Self> {
+        let mut fields = Self(line.split('\t'));
+        match fields.raw()? {
+            PROTOCOL => Ok(fields),
+            _ => Err("Unsupported Mason sidecar protocol".to_string()),
         }
     }
 
-    fn close_all(&mut self) {
-        for (_, mut host) in self.hosts.drain() {
-            host.close();
+    fn raw(&mut self) -> Result<&'a str> {
+        self.0
+            .next()
+            .ok_or_else(|| "Missing Mason sidecar field".to_string())
+    }
+
+    fn text(&mut self) -> Result<String> {
+        decode_text(self.raw()?)
+    }
+
+    fn path(&mut self) -> Result<PathBuf> {
+        self.text().map(PathBuf::from)
+    }
+
+    /// All remaining fields.
+    fn texts(self) -> Result<Vec<String>> {
+        self.0.map(decode_text).collect()
+    }
+
+    fn end(mut self) -> Result<()> {
+        match self.0.next() {
+            None => Ok(()),
+            Some(_) => Err("Unexpected Mason sidecar field".to_string()),
         }
     }
 }
@@ -224,41 +133,84 @@ struct ProjectFile {
     relative: String,
 }
 
-struct LaunchInput {
-    root: PathBuf,
-    file: PathBuf,
-    relative: String,
-    adapter: DebugAdapter,
-    args: Vec<String>,
-    breakpoints: Vec<usize>,
+impl ProjectFile {
+    fn resolve(root: &Path, file: &Path) -> Result<Self> {
+        let root = fs::canonicalize(root)
+            .map_err(|error| format!("Cannot resolve session directory: {error}"))?;
+        let file = fs::canonicalize(file)
+            .map_err(|error| format!("Cannot resolve project file: {error}"))?;
+        let relative = file.strip_prefix(&root).ok().filter(|_| file.is_file());
+        let relative = relative
+            .ok_or("Expected a regular file inside the session directory")?
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            root,
+            file,
+            relative,
+        })
+    }
 }
 
+struct LaunchInput {
+    project: ProjectFile,
+    adapter: DebugAdapter,
+    args: Vec<String>,
+    /// Line numbers, already checked by the tool's schema, separated by commas.
+    breakpoints: String,
+}
+
+impl LaunchInput {
+    /// What the user is asked to allow.
+    fn descriptor(&self) -> String {
+        let mut values = vec![
+            self.adapter.name().to_string(),
+            self.project.relative.clone(),
+        ];
+        values.extend(self.args.iter().cloned());
+        json_array_strings(&values)
+    }
+
+    fn command(&self) -> String {
+        format!(
+            "{{\"action\":\"launch\",\"adapter\":{},\"file\":{},\"args\":{},\"breakpoints\":[{}]}}",
+            json_string(self.adapter.name()),
+            json_string(&self.project.file.to_string_lossy()),
+            json_array_strings(&self.args),
+            self.breakpoints,
+        )
+    }
+}
+
+/// Without names the bridge returns every variable; an empty list would select none.
+fn action_command(action: &str, names: &[String]) -> String {
+    let names = if names.is_empty() {
+        String::new()
+    } else {
+        format!(",\"names\":{}", json_array_strings(names))
+    };
+    format!("{{\"action\":{}{names}}}", json_string(action))
+}
+
+/// One headless Neovim with nvim-dap.
 struct DebugHost {
-    root: PathBuf,
     child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<std::process::ChildStdout>,
-    last_activity: Instant,
+    input: HostInput,
+    output: BufReader<ChildStdout>,
+    errors: thread::JoinHandle<Vec<u8>>,
 }
 
 impl DebugHost {
-    fn spawn(root: &Path, debug_lua: &Path) -> Result<Self> {
+    fn spawn(root: &Path, debug_lua: &Path, input: &HostInput) -> Result<Self> {
         let mut command = Command::new("nvim");
         command
-            .args([
-                "--headless",
-                "-u",
-                "NONE",
-                "-i",
-                "NONE",
-                "-n",
-                "-c",
-                "lua local ok, err = pcall(dofile, vim.env.MASON_DAP_BRIDGE); if not ok then io.stderr:write(tostring(err) .. '\\n'); os.exit(1) end",
-            ])
+            .args(["--headless", "-u", "NONE", "-i", "NONE", "-n", "-c"])
+            .arg("lua local ok, err = pcall(dofile, vim.env.MASON_DAP_BRIDGE); if not ok then io.stderr:write(tostring(err) .. '\\n'); os.exit(1) end")
             .current_dir(root)
+            // The debugged program must not see the tokens in OpenCode's environment.
+            .env_clear()
             .env("HOME", home_directory())
             .env("XDG_DATA_HOME", data_directory())
-            .env("TMPDIR", env::var("TMPDIR").unwrap_or_default())
             .env("LANG", "en_US.UTF-8")
             .env("MASON_DAP_BRIDGE", debug_lua)
             .env("PATH", mason_path())
@@ -267,244 +219,99 @@ impl DebugHost {
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("Cannot start Neovim for DAP: {error}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "Neovim DAP stdin is unavailable".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Neovim DAP stdout is unavailable".to_string())?;
+            .stderr(Stdio::piped());
+        if let Some(directory) = env::var_os("TMPDIR") {
+            command.env("TMPDIR", directory);
+        }
+        let mut child = command.spawn().map_err(|error| start_error(&error))?;
+        *input.lock().unwrap() = child.stdin.take();
         Ok(Self {
-            root: root.to_path_buf(),
+            input: Arc::clone(input),
+            output: BufReader::new(child.stdout.take().ok_or("Neovim has no output")?),
+            errors: read_in_background(child.stderr.take()),
             child,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-            last_activity: Instant::now(),
         })
     }
 
     fn request(&mut self, command: &str) -> Result<String> {
-        if self
-            .child
-            .try_wait()
-            .map_err(|error| format!("Cannot inspect DAP host: {error}"))?
-            .is_some()
-        {
-            return Err("Debug host exited".to_string());
+        if let Some(input) = self.input.lock().unwrap().as_mut() {
+            // A failed write means that Neovim has exited, which the read below reports.
+            let _ = input.write_all(format!("{command}\n").as_bytes());
         }
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "Debug host is closed".to_string())?;
-        stdin
-            .write_all(command.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|error| format!("Cannot send DAP request: {error}"))?;
-        let mut line = String::new();
-        loop {
+        let mut line = Vec::new();
+        while line.trim_ascii().is_empty() {
             line.clear();
-            let count = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|error| format!("Cannot read DAP response: {error}"))?;
-            if count == 0 {
-                return Err("Debug host exited without a response".to_string());
-            }
-            if line.len() > MAX_RESPONSE_BYTES {
-                return Err("DAP response is too large".to_string());
-            }
-            if !line.trim().is_empty() {
-                self.last_activity = Instant::now();
-                return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+            let count = self.output.read_until(b'\n', &mut line);
+            if count.map_err(|error| format!("Cannot read DAP response: {error}"))? == 0 {
+                return Err(self.exit_reason());
             }
         }
+        Ok(text(&line))
     }
 
-    fn close(&mut self) {
-        self.stdin.take();
-        match self.child.try_wait() {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-            Err(_) => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-        }
-    }
-}
-
-impl Drop for DebugHost {
-    fn drop(&mut self) {
+    fn exit_reason(&mut self) -> String {
         self.close();
+        let errors = std::mem::replace(&mut self.errors, thread::spawn(Vec::new));
+        let errors = errors.join().unwrap_or_default();
+        match text(&errors[errors.len().saturating_sub(1024)..]) {
+            reason if reason.is_empty() => "Debug host exited".to_string(),
+            reason => reason,
+        }
+    }
+
+    /// Lets Neovim end the debugged program, and stops it only when it does not.
+    fn close(&mut self) {
+        self.input.lock().unwrap().take();
+        let started = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) {
+            if started.elapsed() >= DAP_CLOSE_TIMEOUT {
+                // The plugin starts this process as the leader of a group that holds the program too.
+                let group = std::process::id().to_string();
+                let _ = Command::new("/bin/sh")
+                    .args(["-c", "kill -KILL -\"$0\"", &group])
+                    .status();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
-fn parse_launch(parts: &[&str], offset: usize) -> Result<LaunchInput> {
-    let root = decode_path(
-        parts
-            .get(offset)
-            .ok_or_else(|| "Missing session directory".to_string())?,
-        "session directory",
-    )?;
-    let file = decode_path(
-        parts
-            .get(offset + 1)
-            .ok_or_else(|| "Missing project file".to_string())?,
-        "project file",
-    )?;
-    let project = canonical_project_file(&root, &file)?;
-    let mut cursor = offset + 2;
-    let args = parse_text_list(parts, &mut cursor, "arguments")?;
-    let breakpoints = parse_number_list(parts, &mut cursor, "breakpoints")?;
-    if cursor != parts.len() {
-        return Err("Unexpected fields in DAP launch request".to_string());
-    }
-    let adapter = DebugAdapter::from_path(&project.file.to_string_lossy())
-        .ok_or_else(|| "Expected .py, .go, .sh or .bash".to_string())?;
-    let argument_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    validate_launch(
-        &project.file.to_string_lossy(),
-        adapter,
-        &argument_refs,
-        &breakpoints,
-    )
-    .map_err(format_launch_error)?;
-    Ok(LaunchInput {
-        root: project.root,
-        file: project.file,
-        relative: project.relative,
-        adapter,
-        args,
-        breakpoints,
-    })
+/// The bridge cuts long values by bytes, which can split a character.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes.trim_ascii()).into_owned()
 }
 
-fn parse_names(parts: &[&str], offset: usize) -> Result<Vec<String>> {
-    let mut cursor = offset;
-    let names = parse_text_list(parts, &mut cursor, "variable names")?;
-    if cursor != parts.len() {
-        return Err("Unexpected fields in DAP action request".to_string());
-    }
-    Ok(names)
-}
-
-fn parse_text_list(parts: &[&str], cursor: &mut usize, label: &str) -> Result<Vec<String>> {
-    let count = parse_count(parts.get(*cursor).copied(), label)?;
-    *cursor += 1;
-    let mut values = Vec::with_capacity(count);
-    for _ in 0..count {
-        let field = parts
-            .get(*cursor)
-            .ok_or_else(|| format!("Missing {label}"))?;
-        values.push(decode_text(field, label)?);
-        *cursor += 1;
-    }
-    Ok(values)
-}
-
-fn parse_number_list(parts: &[&str], cursor: &mut usize, label: &str) -> Result<Vec<usize>> {
-    let count = parse_count(parts.get(*cursor).copied(), label)?;
-    *cursor += 1;
-    let mut values = Vec::with_capacity(count);
-    for _ in 0..count {
-        let field = parts
-            .get(*cursor)
-            .ok_or_else(|| format!("Missing {label}"))?;
-        let value = field
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid {label} value"))?;
-        values.push(value);
-        *cursor += 1;
-    }
-    Ok(values)
-}
-
-fn parse_count(field: Option<&str>, label: &str) -> Result<usize> {
-    let count = field
-        .ok_or_else(|| format!("Missing {label} count"))?
-        .parse::<usize>()
-        .map_err(|_| format!("Invalid {label} count"))?;
-    if count > 64 {
-        return Err(format!("Too many {label}"));
-    }
-    Ok(count)
-}
-
-fn canonical_project_file(root: &Path, file: &Path) -> Result<ProjectFile> {
-    let root = fs::canonicalize(root)
-        .map_err(|error| format!("Cannot resolve session directory: {error}"))?;
-    let file =
-        fs::canonicalize(file).map_err(|error| format!("Cannot resolve project file: {error}"))?;
-    let metadata =
-        fs::metadata(&file).map_err(|error| format!("Cannot inspect project file: {error}"))?;
-    let relative_path = file
-        .strip_prefix(&root)
-        .map_err(|_| "Expected a regular file inside the session directory".to_string())?;
-    let relative = relative_path.to_string_lossy().replace('\\', "/");
-    if !project_file_allowed(&relative, metadata.is_file()) {
-        return Err("Expected a regular file inside the session directory".to_string());
-    }
-    Ok(ProjectFile {
-        root,
-        file,
-        relative,
-    })
-}
-
-fn read_source_line(file: &Path, line: usize) -> Result<String> {
-    if line == 0 {
-        return Err("Specify a valid one-based line and character column.".to_string());
-    }
-    let content =
-        fs::read_to_string(file).map_err(|error| format!("Cannot read project file: {error}"))?;
-    content
-        .split('\n')
-        .nth(line - 1)
-        .map(|value| value.trim_end_matches('\r').to_string())
-        .ok_or_else(|| "Specify a valid one-based line and character column.".to_string())
-}
-
-fn run_lsp(
-    request_lua: &Path,
-    root: &Path,
-    file: &Path,
-    operation: &str,
-    line: Option<usize>,
-    column: Option<usize>,
-) -> Result<String> {
+fn run_lsp(script: &Path, project: &ProjectFile, position: [&str; 3]) -> Result<String> {
     let mut command = Command::new("nvim");
     command
         .args(["--headless", "-u", "NONE", "-i", "NONE", "-n", "-l"])
-        .arg(request_lua)
-        .arg(file)
-        .arg(root)
-        .arg(operation)
-        .arg(line.map_or_else(String::new, |value| value.to_string()))
-        .arg(column.map_or_else(String::new, |value| value.to_string()))
-        .current_dir(root)
+        .args([script, &project.file, &project.root])
+        .args(position)
+        .current_dir(&project.root)
         .env("PATH", mason_path());
     let output = run_capture(command, LSP_TIMEOUT, MAX_LSP_OUTPUT_BYTES)?;
-    let result = output.trim();
-    if result.is_empty() {
+    if output.is_empty() {
         return Err("Neovim LSP client returned an empty response".to_string());
     }
-    Ok(result.to_string())
+    Ok(output)
+}
+
+fn start_error(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => "Neovim (nvim) is required and was not found.".to_string(),
+        _ => format!("Cannot start Neovim: {error}"),
+    }
 }
 
 fn run_capture(mut command: Command, timeout: Duration, max_output: usize) -> Result<String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Cannot start Neovim LSP client: {error}"))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| start_error(&error))?;
     // Read while the client runs: a long answer fills the pipe and would stop it from exiting.
     let stdout = read_in_background(child.stdout.take());
     let stderr = read_in_background(child.stderr.take());
@@ -536,7 +343,7 @@ fn run_capture(mut command: Command, timeout: Duration, max_output: usize) -> Re
             error
         });
     }
-    String::from_utf8(stdout).map_err(|_| "Neovim LSP client returned non-UTF-8 output".to_string())
+    Ok(text(&stdout))
 }
 
 fn read_in_background(source: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
@@ -549,110 +356,13 @@ fn read_in_background(source: Option<impl Read + Send + 'static>) -> thread::Joi
     })
 }
 
-fn launch_descriptor(launch: &LaunchInput) -> String {
-    let mut values = Vec::with_capacity(2 + launch.args.len());
-    values.push(launch.adapter.name().to_string());
-    values.push(launch.relative.clone());
-    values.extend(launch.args.iter().cloned());
-    json_array_strings(&values)
+fn decode_text(field: &str) -> Result<String> {
+    let bytes = base64_decode(field).map_err(|error| format!("Invalid field: {error}"))?;
+    String::from_utf8(bytes).map_err(|_| "A field must be UTF-8".to_string())
 }
 
-fn dap_launch_command(launch: &LaunchInput) -> String {
-    format!(
-        "{{\"action\":\"launch\",\"adapter\":{},\"file\":{},\"args\":{},\"breakpoints\":{}}}",
-        json_string(launch.adapter.name()),
-        json_string(&launch.file.to_string_lossy()),
-        json_array_strings(&launch.args),
-        json_array_numbers(&launch.breakpoints),
-    )
-}
-
-fn dap_action_command(action: DebugAction, names: &[String]) -> String {
-    let mut command = format!("{{\"action\":{}", json_string(action.name()));
-    if action == DebugAction::Variables {
-        command.push_str(",\"names\":");
-        command.push_str(&json_array_strings(names));
-    }
-    command.push('}');
-    command
-}
-
-fn idle_result() -> String {
-    "{\"state\":\"idle\"}".to_string()
-}
-
-fn response_is_error(response: &str) -> bool {
-    response.trim_start().starts_with("{\"error\"")
-}
-
-fn response_is_ended(response: &str) -> bool {
-    response.contains("\"state\":\"ended\"")
-}
-
-fn format_launch_error(error: mason_core::LaunchError) -> String {
-    match error {
-        mason_core::LaunchError::UnsupportedFile => "Expected .py, .go, .sh or .bash".to_string(),
-        mason_core::LaunchError::BashPath => {
-            "bash-debug-adapter requires a simple path without shell metacharacters".to_string()
-        }
-        mason_core::LaunchError::ArgumentControlCharacter => {
-            "Expected single-line arguments".to_string()
-        }
-        mason_core::LaunchError::BashArgument => {
-            "Unsupported metacharacter in Bash arguments".to_string()
-        }
-        mason_core::LaunchError::TooManyArguments => "Too many arguments".to_string(),
-        mason_core::LaunchError::TooManyBreakpoints => "Too many breakpoints".to_string(),
-        mason_core::LaunchError::InvalidBreakpoint => "Breakpoints must start at one".to_string(),
-    }
-}
-
-fn ensure_regular_file(path: &Path, label: &str) -> Result<()> {
-    let metadata =
-        fs::metadata(path).map_err(|error| format!("Cannot inspect {label}: {error}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{label} must be a regular file"));
-    }
-    Ok(())
-}
-
-fn decode_path(field: &str, label: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(decode_text(field, label)?))
-}
-
-fn decode_text(field: &str, label: &str) -> Result<String> {
-    let bytes = base64_decode(field).map_err(|error| format!("Invalid {label}: {error}"))?;
-    String::from_utf8(bytes).map_err(|_| format!("{label} must be UTF-8"))
-}
-
-fn parse_optional_usize(field: &str, label: &str) -> Result<Option<usize>> {
-    if field.is_empty() {
-        return Ok(None);
-    }
-    field
-        .parse::<usize>()
-        .map(Some)
-        .map_err(|_| format!("Invalid {label}"))
-}
-
-fn expect_len(parts: &[&str], expected: usize) -> Result<()> {
-    if parts.len() == expected {
-        Ok(())
-    } else {
-        Err("Invalid Mason sidecar request fields".to_string())
-    }
-}
-
-fn expect_min_len(parts: &[&str], minimum: usize) -> Result<()> {
-    if parts.len() >= minimum {
-        Ok(())
-    } else {
-        Err("Invalid Mason sidecar request fields".to_string())
-    }
-}
-
-fn response_ok(command: &str, fields: &[String]) -> String {
-    let mut response = format!("{PROTOCOL}\tok\t{command}");
+fn response(status: &str, fields: &[String]) -> String {
+    let mut response = format!("{PROTOCOL}\t{status}");
     for field in fields {
         response.push('\t');
         response.push_str(&base64_encode(field.as_bytes()));
@@ -660,16 +370,15 @@ fn response_ok(command: &str, fields: &[String]) -> String {
     response
 }
 
-fn response_error(error: &str) -> String {
-    format!("{PROTOCOL}\terror\t{}", base64_encode(error.as_bytes()))
-}
-
 fn home_directory() -> String {
     env::var("HOME").unwrap_or_else(|_| "/".to_string())
 }
 
 fn data_directory() -> String {
-    env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", home_directory()))
+    env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("{}/.local/share", home_directory()))
 }
 
 fn mason_path() -> String {
@@ -708,15 +417,6 @@ fn json_array_strings(values: &[String]) -> String {
     let values = values
         .iter()
         .map(|value| json_string(value))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("[{values}]")
-}
-
-fn json_array_numbers(values: &[usize]) -> String {
-    let values = values
-        .iter()
-        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
     format!("[{values}]")
@@ -789,60 +489,26 @@ fn base64_value(value: u8) -> Option<u8> {
     }
 }
 
-trait DebugActionName {
-    fn name(self) -> &'static str;
-}
-
-impl DebugActionName for DebugAction {
-    fn name(self) -> &'static str {
-        match self {
-            DebugAction::Launch => "launch",
-            DebugAction::Status => "status",
-            DebugAction::Stack => "stack",
-            DebugAction::Variables => "variables",
-            DebugAction::Next => "next",
-            DebugAction::StepIn => "stepIn",
-            DebugAction::StepOut => "stepOut",
-            DebugAction::Continue => "continue",
-            DebugAction::Stop => "stop",
-        }
-    }
-}
-
-trait DebugAdapterName {
-    fn name(self) -> &'static str;
-}
-
-impl DebugAdapterName for DebugAdapter {
-    fn name(self) -> &'static str {
-        match self {
-            DebugAdapter::Python => "python",
-            DebugAdapter::Go => "go",
-            DebugAdapter::Bash => "bash",
-        }
-    }
-}
-
 fn main() {
-    let stdin = io::stdin();
-    let mut service = Service::new();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(error) => {
-                eprintln!("Mason sidecar stdin error: {error}");
-                break;
+    let (sender, requests) = mpsc::channel();
+    let mut service = Service::default();
+    let input = Arc::clone(&service.input);
+    // Reads apart from the work, so that the plugin can end a step that is still running.
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(io::Result::ok) {
+            if sender.send(line).is_err() {
+                return;
             }
-        };
-        let (response, stop) = service.handle(&line);
-        println!("{response}");
-        if let Err(error) = io::stdout().flush() {
-            eprintln!("Mason sidecar stdout error: {error}");
-            break;
         }
-        if stop {
+        input.lock().unwrap().take();
+    });
+    for line in requests {
+        let mut stdout = io::stdout().lock();
+        if writeln!(stdout, "{}", service.handle(&line)).is_err() || stdout.flush().is_err() {
             break;
         }
     }
-    service.close_all();
+    if let Some(mut host) = service.host {
+        host.close();
+    }
 }

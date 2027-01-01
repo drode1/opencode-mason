@@ -1,6 +1,7 @@
 {
   "name": "opencode-mason",
   "version": "1.0.5",
+  "description": "LSP and DAP tools for OpenCode that use the servers and debuggers installed with Mason",
   "private": true,
   "type": "module",
   "files": [

@@ -1,11 +1,11 @@
-# opencode-mason
+# Mason for OpenCode
 
 <p align="center">
   <a href="README.md">English</a> |
   <a href="README_RU.md">Русский</a>
 </p>
 
-> **Disclaimer.** This is an independent plugin. It is not affiliated with, endorsed by or maintained by the OpenCode project or Anomaly.
+> **Disclaimer.** This is an independent plugin. It is not affiliated with, endorsed by or maintained by the OpenCode project, Anomaly, Mason or Neovim.
 
 An OpenCode server plugin with two tools: `lsp` and `dap`. It uses the tools you already installed with Mason.
 

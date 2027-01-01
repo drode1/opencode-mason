@@ -23,7 +23,7 @@ if (lsp >= 0) {
   log("lsp")
   if (file.includes("broken")) { console.error("language server failed"); process.exit(1) }
   const answer = file.includes("refused") ? { error: "no server" } : { file, root, operation, line, column, big: "я".repeat(40000) }
-  setTimeout(() => process.stdout.write(JSON.stringify(answer)), file.includes("slow") ? 700 : 0)
+  setTimeout(() => process.stdout.write(JSON.stringify(answer)), file.includes("endless") ? 20000 : file.includes("slow") ? 700 : 0)
 } else {
   log("start")
   let state = "stopped", stuck = false
@@ -172,8 +172,8 @@ test("a cancel, a deleted chat and idle time let Neovim end the program", async 
   const query = new AbortController()
   const started = Date.now()
   setTimeout(() => query.abort(), 100)
-  await assert.rejects(lsp({ path: "slow.py", operation: "hover" }, { signal: query.signal }), /interrupted/)
-  assert.ok(Date.now() - started < 500)
+  await assert.rejects(lsp({ path: "endless.py", operation: "hover" }, { signal: query.signal }), /interrupted/)
+  assert.ok(Date.now() - started < 10_000, "a cancelled request does not wait for its answer")
 })
 
 test("a Neovim that does not end is killed together with the debugged program", async (t) => {
@@ -181,17 +181,19 @@ test("a Neovim that does not end is killed together with the debugged program", 
   const { dap, send } = await open("folder")
   await dap({ action: "launch", path: "stuck.py" })
   const program = Number((await events()).find((event) => event.startsWith("program")).split(" ")[1])
-  const alive = () => {
+  const alive = async () => {
+    // In a CI container nothing collects an orphan, so a killed program stays in the process list as a zombie.
+    if (/\) Z /.test(await readFile(`/proc/${program}/stat`, "utf8").catch(() => ""))) return false
     try {
       return process.kill(program, 0)
     } catch {
       return false
     }
   }
-  assert.equal(alive(), true)
+  assert.equal(await alive(), true)
   send({ type: "session.deleted", data: { sessionID: "folder" } })
-  for (let attempt = 0; attempt < 80 && alive(); attempt += 1) await delay(100)
-  assert.equal(alive(), false)
+  for (let attempt = 0; attempt < 80 && await alive(); attempt += 1) await delay(100)
+  assert.equal(await alive(), false)
 })
 
 test("the sidecar answers a malformed request and goes on with the next one", () => {
